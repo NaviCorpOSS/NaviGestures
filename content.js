@@ -597,6 +597,102 @@ let gestureCurveScaleLen = 0;
     }
   }
 
+  const FRAME_OFFSET_MSG_KEY = "__navigesturesFrameOffset";
+  const FRAME_OFFSET_TIMEOUT_MS = 250;
+  let frameOffsetRequestSeq = 0;
+  const pendingFrameOffsetRequests = new Map();
+
+  /** Content-box origin of the child frame whose window is `source`, in this viewport. */
+  function childFrameOriginInViewport(source) {
+    for (const el of document.querySelectorAll("iframe, frame")) {
+      let win = null;
+      try {
+        win = el.contentWindow;
+      } catch (_) {
+        /* ignore */
+      }
+      if (win !== source) continue;
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return {
+        x: r.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+        y: r.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Offset of this frame's viewport origin within the top viewport. Same-origin
+   * chains resolve via frameElement; across a cross-origin boundary frameElement
+   * is null, so the parent's content script is asked over postMessage and each
+   * level adds its iframe's position. Resolves null on timeout.
+   */
+  function requestFrameOffsetInTopViewport() {
+    if (NG_IS_TOP_FRAME) return Promise.resolve({ x: 0, y: 0 });
+    const sync = clientCoordsInTopViewport(0, 0);
+    if (sync) return Promise.resolve({ x: sync.clientX, y: sync.clientY });
+    return new Promise((resolve) => {
+      frameOffsetRequestSeq += 1;
+      const id = `${randomNaviGesturesUiSuffix()}-${frameOffsetRequestSeq}`;
+      const timer = setTimeout(() => {
+        pendingFrameOffsetRequests.delete(id);
+        resolve(null);
+      }, FRAME_OFFSET_TIMEOUT_MS);
+      pendingFrameOffsetRequests.set(id, (offset) => {
+        clearTimeout(timer);
+        resolve(offset);
+      });
+      try {
+        window.parent.postMessage({ [FRAME_OFFSET_MSG_KEY]: "request", id }, "*");
+      } catch (_) {
+        pendingFrameOffsetRequests.delete(id);
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  function onFrameOffsetMessage(event) {
+    const data = event.data;
+    if (!data || typeof data !== "object") return;
+    const kind = data[FRAME_OFFSET_MSG_KEY];
+    if (!kind || typeof data.id !== "string") return;
+    if (kind === "request") {
+      const source = event.source;
+      if (!source) return;
+      const origin = childFrameOriginInViewport(source);
+      if (!origin) return;
+      void requestFrameOffsetInTopViewport().then((own) => {
+        if (!own) return;
+        try {
+          source.postMessage(
+            {
+              [FRAME_OFFSET_MSG_KEY]: "reply",
+              id: data.id,
+              x: own.x + origin.x,
+              y: own.y + origin.y,
+            },
+            "*",
+          );
+        } catch (_) {
+          /* ignore */
+        }
+      });
+      return;
+    }
+    if (kind === "reply" && event.source === window.parent) {
+      const done = pendingFrameOffsetRequests.get(data.id);
+      if (!done) return;
+      pendingFrameOffsetRequests.delete(data.id);
+      if (Number.isFinite(data.x) && Number.isFinite(data.y)) {
+        done({ x: data.x, y: data.y });
+      } else {
+        done(null);
+      }
+    }
+  }
+
   function setSuppressFollowingContextMenu() {
     suppressNextContextMenu = true;
     if (!NG_IS_TOP_FRAME) return;
@@ -2198,15 +2294,58 @@ let gestureCurveScaleLen = 0;
     );
   }
 
-  function subframeOnMouseDownForRelay(event) {
-    const xy = clientCoordsInTopViewport(event.clientX, event.clientY);
-    if (!xy) return;
+  /** Last resolved top-viewport offset of this (cross-origin) frame. */
+  let crossOriginFrameOffset = null;
+  /** Relays held back while the offset is being resolved; null when idle. */
+  let crossOriginRelayQueue = null;
 
+  function relayCrossOrigin(kind, payload) {
+    if (crossOriginRelayQueue) {
+      crossOriginRelayQueue.push([kind, payload]);
+      return;
+    }
+    // Unresolvable offset: relay anyway; directions only depend on deltas.
+    const offset = crossOriginFrameOffset || { x: 0, y: 0 };
+    payload.clientX += offset.x;
+    payload.clientY += offset.y;
+    relayPointerToMainFrame(kind, payload);
+  }
+
+  function refreshCrossOriginFrameOffset() {
+    if (crossOriginRelayQueue) return;
+    crossOriginRelayQueue = [];
+    void requestFrameOffsetInTopViewport().then((offset) => {
+      if (offset) crossOriginFrameOffset = offset;
+      const queued = crossOriginRelayQueue;
+      crossOriginRelayQueue = null;
+      for (const [kind, payload] of queued) relayCrossOrigin(kind, payload);
+    });
+  }
+
+  /**
+   * Relay in top-viewport coordinates. Cross-origin frames (e.g. full-page
+   * consent dialogs) have no frameElement, so their offset is resolved via
+   * parent frames on each press and events are queued until it arrives.
+   */
+  function relaySubframePointer(kind, event, makeEnvelope, isPress) {
+    const xy = clientCoordsInTopViewport(event.clientX, event.clientY);
+    if (xy) {
+      relayPointerToMainFrame(kind, makeEnvelope(event, xy));
+      return;
+    }
+    if (isPress || !crossOriginFrameOffset) refreshCrossOriginFrameOffset();
+    relayCrossOrigin(
+      kind,
+      makeEnvelope(event, { clientX: event.clientX, clientY: event.clientY }),
+    );
+  }
+
+  function subframeOnMouseDownForRelay(event) {
     if (isRockerMouseDown(event) || isLrRockerMouseDown(event)) {
       suppressPointerEventsAfterRocker();
       event.preventDefault();
       event.stopPropagation();
-      relayPointerToMainFrame("mousedown", envelopeFromMouse(event, xy));
+      relaySubframePointer("mousedown", event, envelopeFromMouse, true);
       return;
     }
     if (!isMatchingMouseButton(event.button)) return;
@@ -2217,34 +2356,28 @@ let gestureCurveScaleLen = 0;
       armSubframeRightGestureContextGuard();
       subframeRightGestureButtonDown = true;
     }
-    relayPointerToMainFrame("mousedown", envelopeFromMouse(event, xy));
+    relaySubframePointer("mousedown", event, envelopeFromMouse, true);
   }
 
   function subframeOnMouseMoveForRelay(event) {
     if ((event.buttons & 7) === 0) return;
-    const xy = clientCoordsInTopViewport(event.clientX, event.clientY);
-    if (!xy) return;
-    relayPointerToMainFrame("mousemove", envelopeFromMouse(event, xy));
+    relaySubframePointer("mousemove", event, envelopeFromMouse, false);
   }
 
   function subframeOnMouseUpForRelay(event) {
-    const xy = clientCoordsInTopViewport(event.clientX, event.clientY);
-    if (!xy) return;
     if (settings.triggerMouseButton === "right" && event.button === 2) {
       disarmSubframeRightGestureContextGuard();
       subframeRightGestureButtonDown = false;
     }
-    relayPointerToMainFrame("mouseup", envelopeFromMouse(event, xy));
+    relaySubframePointer("mouseup", event, envelopeFromMouse, false);
   }
 
   function subframeOnWheelForRelay(event) {
     if (!isLikelyRockerWheelEvent(event)) return;
-    const xy = clientCoordsInTopViewport(event.clientX, event.clientY);
-    if (!xy) return;
     suppressPointerEventsAfterRocker();
     event.preventDefault();
     event.stopPropagation();
-    relayPointerToMainFrame("wheel", envelopeFromWheel(event, xy));
+    relaySubframePointer("wheel", event, envelopeFromWheel, false);
   }
 
   function subframeRelayContextMenu(event) {
@@ -2314,6 +2447,9 @@ let gestureCurveScaleLen = 0;
       passive: false,
     });
   }
+
+  // Every frame answers offset requests from its child frames.
+  window.addEventListener("message", onFrameOffsetMessage, true);
 
   if (NG_IS_TOP_FRAME) {
     void attachGestureListenersAfterSettings();
