@@ -21,24 +21,31 @@ if [[ ! -f "${CHROME_MANIFEST}" ]]; then
   exit 1
 fi
 
+# Everything the extension loads at runtime. Listed explicitly so that docs,
+# tools and other files in the project folder never end up in a release.
+EXTENSION_FILES=(
+  background.js
+  common.js
+  content.js
+  options.html
+  options.js
+  popup.html
+  popup.js
+  icons/icon-16.png
+  icons/icon-32.png
+  icons/icon-48.png
+  icons/icon-128.png
+)
+
 copy_common_files() {
   local target_dir="$1"
 
   rm -rf "${target_dir}"
-  mkdir -p "${target_dir}"
+  mkdir -p "${target_dir}/icons"
 
-  local item
-  for item in "${ROOT_DIR}"/*; do
-    local base
-    base="$(basename "${item}")"
-
-    case "${base}" in
-      dist|build.sh|manifest.json|manifest.chromium.json)
-        continue
-        ;;
-    esac
-
-    cp -R "${item}" "${target_dir}/"
+  local file
+  for file in "${EXTENSION_FILES[@]}"; do
+    cp "${ROOT_DIR}/${file}" "${target_dir}/${file}"
   done
 }
 

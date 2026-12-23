@@ -3,7 +3,7 @@
   const isBrowserApi = typeof browser !== "undefined";
   const ZOOM_STEP = 0.1;
   const MIN_ZOOM = 0.3;
-  const MAX_ZOOM = 3;
+  const MAX_ZOOM = 5;
 
   function runTabAction(method, tabId, extra) {
     if (isBrowserApi) {
@@ -128,9 +128,13 @@
   }
 
   async function adjustTabZoom(tabId, delta) {
-    const current = await getTabZoom(tabId);
-    const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(current) + delta));
-    await setTabZoom(tabId, next);
+    const current = Number(await getTabZoom(tabId));
+    // A tab already beyond our limits must not jump back the other way.
+    const next =
+      delta > 0
+        ? Math.max(current, Math.min(MAX_ZOOM, current + delta))
+        : Math.min(current, Math.max(MIN_ZOOM, current + delta));
+    if (next !== current) await setTabZoom(tabId, next);
   }
 
   async function setWindowState(windowId, state) {
@@ -138,11 +142,39 @@
     await updateWindow(windowId, { state });
   }
 
+  /** Fallback for browsers without storage.session; lost if the script restarts. */
+  const windowStatesBeforeFullscreen = new Map();
+
+  async function rememberWindowState(windowId, state) {
+    const key = `beforeFullscreen:${windowId}`;
+    if (api.storage.session) await api.storage.session.set({ [key]: state });
+    else windowStatesBeforeFullscreen.set(key, state);
+  }
+
+  async function takeRememberedWindowState(windowId) {
+    const key = `beforeFullscreen:${windowId}`;
+    if (api.storage.session) {
+      const data = await api.storage.session.get(key);
+      await api.storage.session.remove(key);
+      return data[key];
+    }
+    const state = windowStatesBeforeFullscreen.get(key);
+    windowStatesBeforeFullscreen.delete(key);
+    return state;
+  }
+
   async function toggleWindowFullscreen(windowId) {
     if (!windowId) return;
-    const currentWindow = await getWindow(windowId);
-    const nextState = currentWindow && currentWindow.state === "fullscreen" ? "normal" : "fullscreen";
-    await updateWindow(windowId, { state: nextState });
+    const { state } = await getWindow(windowId);
+    if (state !== "fullscreen") {
+      await rememberWindowState(windowId, state);
+      await updateWindow(windowId, { state: "fullscreen" });
+      return;
+    }
+    const previous = await takeRememberedWindowState(windowId);
+    await updateWindow(windowId, {
+      state: previous === "maximized" ? "maximized" : "normal",
+    });
   }
 
   function getRecentlyClosed(query) {
@@ -251,50 +283,41 @@
     }
   }
 
-  function getAllFramesInTab(tabId) {
-    const nav = api.webNavigation;
-    if (!nav || typeof nav.getAllFrames !== "function") {
-      return Promise.resolve(null);
-    }
-    if (isBrowserApi) {
-      return nav.getAllFrames({ tabId }).catch(() => null);
-    }
-    return new Promise((resolve) => {
-      try {
-        nav.getAllFrames({ tabId }, (frames) => {
-          const err = api.runtime && api.runtime.lastError;
-          resolve(err ? null : frames);
-        });
-      } catch (_) {
-        resolve(null);
-      }
-    });
-  }
-
-  function sendTabMessageToFrame(tabId, message, frameId) {
-    let p = null;
+  /** Without a frameId the message reaches every frame in the tab. */
+  function broadcastTabMessageToAllFrames(tabId, message) {
     try {
-      p = api.tabs.sendMessage(tabId, message, { frameId });
+      const p = api.tabs.sendMessage(tabId, message);
+      if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (_) {
       /* ignore */
     }
-    if (p && typeof p.catch === "function") p.catch(() => {});
   }
 
-  function broadcastTabMessageToAllFrames(tabId, message) {
-    void getAllFramesInTab(tabId).then((frames) => {
-      if (!Array.isArray(frames) || frames.length === 0) {
-        sendTabMessageToFrame(tabId, message, 0);
-        return;
-      }
-      const seen = new Set();
-      for (const frame of frames) {
-        if (!frame || typeof frame.frameId !== "number") continue;
-        if (seen.has(frame.frameId)) continue;
-        seen.add(frame.frameId);
-        sendTabMessageToFrame(tabId, message, frame.frameId);
-      }
-    });
+  const actionApi = api.action || api.browserAction;
+
+  /**
+   * Mark the toolbar button for a tab whose site has gestures turned off.
+   * Browsers drop per-tab values on navigation, so only that page needs to ask.
+   */
+  function showSiteDisabled(tabId, disabled) {
+    const calls = [
+      ["setBadgeBackgroundColor", { tabId, color: "#5a6d9c" }],
+      ["setBadgeText", { tabId, text: disabled ? "off" : "" }],
+      [
+        "setTitle",
+        {
+          tabId,
+          title: disabled
+            ? "NaviGestures (off on this site)"
+            : "NaviGestures",
+        },
+      ],
+    ];
+    for (const [method, details] of calls) {
+      const p = actionApi[method](details);
+      // The tab may already be gone.
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
   }
 
   api.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -360,6 +383,16 @@
         .catch(() => sendResponse({ zoom: 1 }));
       return true;
     }
+    if (message.type === "navigestures-get-top-url") {
+      sendResponse({ url: (sender && sender.tab && sender.tab.url) || "" });
+      return false;
+    }
+    if (message.type === "navigestures-site-disabled") {
+      if (tabFromSender != null) {
+        showSiteDisabled(tabFromSender, !!message.disabled);
+      }
+      return false;
+    }
     if (message.type === "navigestures-perform-action") {
       performAction(message.action, sender && sender.tab ? sender.tab : null);
     }
@@ -373,20 +406,4 @@
       if (p && typeof p.catch === "function") p.catch(() => {});
     });
   }
-
-  const actionApi = api.action || api.browserAction;
-  if (!actionApi || !actionApi.onClicked) return;
-
-  actionApi.onClicked.addListener(() => {
-    if (isBrowserApi) {
-      api.runtime.openOptionsPage().catch(() => {});
-      return;
-    }
-
-    try {
-      api.runtime.openOptionsPage(() => {});
-    } catch (_) {
-      // Ignore.
-    }
-  });
 })();

@@ -18,14 +18,33 @@
   const GESTURE_HINT_MAX_WIDTH_PX = 280;
   /** Grace window after modified right-click gestures; catches mouseup-deferred Linux menus. */
   const MODIFIED_RIGHT_CONTEXT_SUPPRESS_MS = 2500;
+  const NEXT_CONTEXT_MENU_SUPPRESS_MS = 1000;
+  /** How long the click-capturing overlay outlives a modified right-click. */
+  const MODIFIED_RIGHT_OVERLAY_LINGER_MS = 200;
+  /** Moves without the button for this long mean the release was never delivered. */
+  const LOST_RELEASE_GRACE_MS = 200;
+  /** Window after a middle-button drag in which its auxclick must not open a link. */
+  const MIDDLE_DRAG_CLICK_SUPPRESS_MS = 300;
   let settings = common.sanitizeSettings(common.DEFAULT_SETTINGS);
+  /** Site keys (see common.siteKeyFromUrl) that gestures are turned off for. */
+  let disabledSites = [];
+  /** False until settings load, and while gestures are off for this site. */
+  let gesturesActive = false;
   let tracking = false;
   /** Press origin while waiting for activation drag; cleared when tracking starts. */
   let pendingGesturePress = null;
+  /** Origin of the latest gesture press, kept after tracking starts. */
+  let lastGesturePress = null;
+  let suppressAuxClickUntil = 0;
+  /** A rocker fired with the right button down; its release may open a menu. */
+  let rockerHoldsRightButton = false;
+  /** When moves without the gesture button began during a gesture; 0 if none. */
+  let buttonUpSince = 0;
   let path = [];
   let anchorPoint = null;
   let totalDistance = 0;
-  let suppressNextContextMenu = false;
+  /** One context menu is suppressed if it arrives before this time. */
+  let suppressNextContextMenuUntil = 0;
   /** True while the configured right-click gesture button is held after a committed press. */
   let rightGestureButtonDown = false;
   let modifiedRightContextSuppressUntil = 0;
@@ -43,7 +62,6 @@
 let gestureCurveScaleLen = 0;
   let gestureStartClientPoint = null;
   let clearTrailTimer = null;
-  let trailLastPoint = null;
   let trailPixelRatio = 1;
   let blockGestureUntilRelease = false;
   let lastRightStationaryClickAt = 0;
@@ -83,6 +101,11 @@ let gestureCurveScaleLen = 0;
     return String(Math.random()).slice(2, 18);
   }
 
+  /** Unlike document.createElement, yields real HTML elements in SVG/XML documents. */
+  function createHtmlElement(tagName) {
+    return document.createElementNS("http://www.w3.org/1999/xhtml", tagName);
+  }
+
   function nowTimeLabel() {
     const d = new Date();
     return (
@@ -107,13 +130,13 @@ let gestureCurveScaleLen = 0;
     if (!settings.showDebugLogWindow || debugPanel || !document.documentElement)
       return;
     const uid = randomNaviGesturesUiSuffix();
-    const host = document.createElement("div");
+    const host = createHtmlElement("div");
     host.id = `ng-dbg-host-${uid}`;
     host.setAttribute("data-navigestures-ui", "debug");
     host.style.cssText =
       "position:fixed;right:12px;bottom:12px;z-index:2147483646;pointer-events:auto;display:block;";
     const shadow = host.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
+    const style = createHtmlElement("style");
     style.textContent = `
       *, *::before, *::after { box-sizing: border-box; }
       .ng-dbg-shell {
@@ -182,21 +205,21 @@ let gestureCurveScaleLen = 0;
     `;
     shadow.appendChild(style);
 
-    const shell = document.createElement("section");
+    const shell = createHtmlElement("section");
     shell.className = "ng-dbg-shell";
     shell.id = `ng-dbg-panel-${uid}`;
     shell.setAttribute("aria-label", "NaviGestures debug logs");
 
-    const header = document.createElement("div");
+    const header = createHtmlElement("div");
     header.className = "ng-dbg-header";
     header.id = `ng-dbg-head-${uid}`;
 
-    const title = document.createElement("strong");
+    const title = createHtmlElement("strong");
     title.className = "ng-dbg-title";
     title.id = `ng-dbg-title-${uid}`;
     title.textContent = "NaviGestures debug";
 
-    const copyBtn = document.createElement("button");
+    const copyBtn = createHtmlElement("button");
     copyBtn.type = "button";
     copyBtn.className = "ng-dbg-btn";
     copyBtn.id = `ng-dbg-copy-${uid}`;
@@ -210,7 +233,7 @@ let gestureCurveScaleLen = 0;
       }
     });
 
-    const clearBtn = document.createElement("button");
+    const clearBtn = createHtmlElement("button");
     clearBtn.type = "button";
     clearBtn.className = "ng-dbg-btn";
     clearBtn.id = `ng-dbg-clear-${uid}`;
@@ -221,17 +244,17 @@ let gestureCurveScaleLen = 0;
       appendDebugLog("Log cleared.");
     });
 
-    const collapseBtn = document.createElement("button");
+    const collapseBtn = createHtmlElement("button");
     collapseBtn.type = "button";
     collapseBtn.className = "ng-dbg-btn";
     collapseBtn.id = `ng-dbg-collapse-${uid}`;
     collapseBtn.textContent = "Hide";
 
-    debugLogBody = document.createElement("pre");
+    debugLogBody = createHtmlElement("pre");
     debugLogBody.className = "ng-dbg-body";
     debugLogBody.id = `ng-dbg-log-${uid}`;
 
-    debugCandidatesEl = document.createElement("div");
+    debugCandidatesEl = createHtmlElement("div");
     debugCandidatesEl.className = "ng-dbg-candidates";
     debugCandidatesEl.id = `ng-dbg-cand-${uid}`;
     debugCandidatesEl.setAttribute("aria-live", "polite");
@@ -276,7 +299,7 @@ let gestureCurveScaleLen = 0;
 
   function syncDebugPanelVisibility() {
     if (!NG_IS_TOP_FRAME) return;
-    if (settings.showDebugLogWindow) {
+    if (settings.showDebugLogWindow && gesturesActive) {
       createDebugPanel();
       return;
     }
@@ -348,8 +371,10 @@ let gestureCurveScaleLen = 0;
     }
     if (action === "none" || !rockerLabel) return false;
     if (tracking) cancelGesture();
+    clearPendingGesturePress();
     suppressPointerEventsAfterRocker();
     setSuppressFollowingContextMenu();
+    rockerHoldsRightButton = isRightButtonPressed(event.buttons);
     event.preventDefault();
     event.stopPropagation();
     appendDebugLog(
@@ -365,12 +390,44 @@ let gestureCurveScaleLen = 0;
     return "none";
   }
 
+  function hidesHorizontalOverflow(el) {
+    const overflow = getComputedStyle(el).overflowX;
+    return overflow === "hidden" || overflow === "clip";
+  }
+
+  /** Whether the page, or an element under the pointer, scrolls sideways. */
+  function canScrollHorizontally(event) {
+    const root = document.scrollingElement;
+    if (
+      root &&
+      root.scrollWidth - root.clientWidth > 1 &&
+      !hidesHorizontalOverflow(document.documentElement) &&
+      !(document.body && hidesHorizontalOverflow(document.body))
+    ) {
+      return true;
+    }
+    // Relayed iframe events have no path; the iframe has checked its own.
+    const path = event.composedPath ? event.composedPath() : [];
+    return path.some((node) => {
+      if (!(node instanceof Element) || node === root) return false;
+      if (node.scrollWidth - node.clientWidth <= 1) return false;
+      const overflow = getComputedStyle(node).overflowX;
+      return overflow === "auto" || overflow === "scroll";
+    });
+  }
+
+  /**
+   * Some mice report the middle rocker as a wheel tilt. Trackpads and
+   * Shift+wheel send the same events to scroll, so leave those alone wherever
+   * there is something to scroll.
+   */
   function isLikelyRockerWheelEvent(event) {
+    if (event.shiftKey) return false;
     const absX = Math.abs(event.deltaX);
     const absY = Math.abs(event.deltaY);
     if (absX < ROCKER_WHEEL_MIN_DELTA_X) return false;
     if (absX < absY * ROCKER_WHEEL_DOMINANCE_RATIO) return false;
-    return true;
+    return !canScrollHorizontally(event);
   }
 
   function suppressPointerEventsAfterRocker() {
@@ -411,8 +468,20 @@ let gestureCurveScaleLen = 0;
     pendingGesturePress = null;
   }
 
+  function movedSincePress(press, event) {
+    if (!press) return false;
+    const distance = Math.hypot(
+      event.clientX - press.clientX,
+      event.clientY - press.clientY,
+    );
+    return distance >= GESTURE_ACTIVATION_DRAG_PX;
+  }
+
   function armGesturePress(clientX, clientY) {
     pendingGesturePress = { clientX, clientY };
+    lastGesturePress = pendingGesturePress;
+    // Firefox does not report zoom changes while the background is suspended.
+    void requestTabZoomFromBackground();
     appendDebugLog(
       `Gesture press armed at (${Math.round(clientX)}, ${Math.round(clientY)}); waiting for ${GESTURE_ACTIVATION_DRAG_PX}px drag.`,
     );
@@ -439,7 +508,7 @@ let gestureCurveScaleLen = 0;
 
   function clearRightClickPressSuppression() {
     rightGestureButtonDown = false;
-    suppressNextContextMenu = false;
+    suppressNextContextMenuUntil = 0;
     clearPendingGesturePress();
     if (rightGestureButtonDownReleaseTimer != null) {
       clearTimeout(rightGestureButtonDownReleaseTimer);
@@ -449,7 +518,7 @@ let gestureCurveScaleLen = 0;
 
   function clearModifiedRightGestureSuppressionState() {
     modifiedRightContextSuppressUntil = 0;
-    suppressNextContextMenu = false;
+    suppressNextContextMenuUntil = 0;
     rightGestureButtonDown = false;
     clearPendingGesturePress();
     if (rightGestureButtonDownReleaseTimer != null) {
@@ -471,7 +540,7 @@ let gestureCurveScaleLen = 0;
 
   function shouldBlockGestureContextMenu() {
     return (
-      suppressNextContextMenu ||
+      Date.now() < suppressNextContextMenuUntil ||
       rightGestureButtonDown ||
       tracking ||
       Date.now() < modifiedRightContextSuppressUntil
@@ -511,7 +580,7 @@ let gestureCurveScaleLen = 0;
       armModifiedRightContextMenuSuppress(MODIFIED_RIGHT_CONTEXT_SUPPRESS_MS);
       event.preventDefault();
       event.stopPropagation();
-      hideModifiedRightGestureCaptureOverlay(MODIFIED_RIGHT_CONTEXT_SUPPRESS_MS);
+      hideModifiedRightGestureCaptureOverlay(MODIFIED_RIGHT_OVERLAY_LINGER_MS);
     }
     scheduleRightGestureButtonDownRelease();
   }
@@ -533,7 +602,7 @@ let gestureCurveScaleLen = 0;
     const root = document.documentElement;
     if (!root) return;
     if (!modifiedRightGestureCaptureOverlay) {
-      const el = document.createElement("div");
+      const el = createHtmlElement("div");
       el.setAttribute("data-navigestures-modified-right-capture", "");
       el.style.cssText =
         "position:fixed;inset:0;z-index:2147483646;background:transparent;cursor:default;";
@@ -575,7 +644,7 @@ let gestureCurveScaleLen = 0;
       ) {
         modifiedRightGestureCaptureOverlay.remove();
       }
-    }, delayMs || MODIFIED_RIGHT_CONTEXT_SUPPRESS_MS);
+    }, delayMs);
   }
 
   function clientCoordsInTopViewport(clientX, clientY) {
@@ -694,7 +763,7 @@ let gestureCurveScaleLen = 0;
   }
 
   function setSuppressFollowingContextMenu() {
-    suppressNextContextMenu = true;
+    suppressNextContextMenuUntil = Date.now() + NEXT_CONTEXT_MENU_SUPPRESS_MS;
     if (!NG_IS_TOP_FRAME) return;
     try {
       api.runtime.sendMessage({ type: "navigestures-broadcast-context-suppress" });
@@ -736,7 +805,7 @@ let gestureCurveScaleLen = 0;
   }
 
   function applyRelayedPointer(relay) {
-    if (!NG_IS_TOP_FRAME || !relay || !relay.kind) return;
+    if (!NG_IS_TOP_FRAME || !gesturesActive || !relay || !relay.kind) return;
     switch (relay.kind) {
       case "mousedown":
         onMouseDown(buildRelaySynthEvent(relay));
@@ -841,18 +910,113 @@ let gestureCurveScaleLen = 0;
   }
 
   async function loadSettings() {
-    const data = await storageGet("settings");
+    const data = await storageGet(["settings", common.DISABLED_SITES_KEY]);
     settings = common.sanitizeSettings(
       data.settings || common.DEFAULT_SETTINGS,
     );
+    disabledSites = common.sanitizeDisabledSites(
+      data[common.DISABLED_SITES_KEY],
+    );
+  }
+
+  function requestTopUrlFromBackground() {
+    return new Promise((resolve) => {
+      const message = { type: "navigestures-get-top-url" };
+      const done = (response) => resolve((response && response.url) || "");
+      try {
+        if (isBrowserApi) {
+          api.runtime.sendMessage(message).then(done, () => done(null));
+        } else {
+          api.runtime.sendMessage(message, (response) => {
+            done(api.runtime.lastError ? null : response);
+          });
+        }
+      } catch (_) {
+        done(null);
+      }
+    });
+  }
+
+  /** Iframes follow the page they are embedded in, not their own address. */
+  async function resolveTopSiteKey() {
+    try {
+      return common.siteKeyFromUrl(window.top.location.href);
+    } catch (_) {
+      // Cross-origin: ask the browser, then the background script.
+    }
+    const ancestors = window.location.ancestorOrigins;
+    const topOrigin = ancestors && ancestors[ancestors.length - 1];
+    return (
+      common.siteKeyFromUrl(topOrigin) ||
+      common.siteKeyFromUrl(await requestTopUrlFromBackground())
+    );
+  }
+
+  async function updateSiteState() {
+    const siteKey = disabledSites.length ? await resolveTopSiteKey() : null;
+    // The list may have changed during the wait, so test the current one.
+    const disabled = siteKey !== null && disabledSites.includes(siteKey);
+    applyActiveState(!disabled);
+    reportSiteDisabled(disabled);
+  }
+
+  let siteReportedDisabled = false;
+
+  /** Lets the background script mark the toolbar button for this tab. */
+  function reportSiteDisabled(disabled) {
+    if (!NG_IS_TOP_FRAME || disabled === siteReportedDisabled) return;
+    if (document.prerendering) {
+      // Not the tab's visible page yet.
+      document.addEventListener("prerenderingchange", () => updateSiteState(), {
+        once: true,
+      });
+      return;
+    }
+    siteReportedDisabled = disabled;
+    try {
+      const sent = api.runtime.sendMessage({
+        type: "navigestures-site-disabled",
+        disabled,
+      });
+      if (sent && typeof sent.catch === "function") sent.catch(() => {});
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  /** Bring listeners and page UI in line with the settings and site state. */
+  function applyActiveState(active) {
+    const turnedOff = gesturesActive && !active;
+    gesturesActive = active;
+    if (turnedOff) clearAllGestureState();
+    syncListeners();
+    if (!NG_IS_TOP_FRAME) return;
+    syncDebugPanelVisibility();
+    if (!active) return;
     applyTrailStyle();
     applyGestureHintStyle();
-    syncDebugPanelVisibility();
-    await requestTabZoomFromBackground();
     refreshOverlaysForZoom();
+    void requestTabZoomFromBackground();
     appendDebugLog(
-      `Settings loaded: minSegmentPx=${settings.minSegmentPx}, inaccuracy=${settings.inaccuracyDegrees}°, trainingMode=${settings.trainingMode}, trigger=${settings.triggerMouseButton}, rockerLeft=${settings.rockerMiddleLeftAction}, rockerRight=${settings.rockerMiddleRightAction}, lrRockerLeft=${settings.rockerLrLeftAction}, lrRockerRight=${settings.rockerLrRightAction}`,
+      `Settings applied: minSegmentPx=${settings.minSegmentPx}, inaccuracy=${settings.inaccuracyDegrees}°, trainingMode=${settings.trainingMode}, trigger=${settings.triggerMouseButton}, rockerLeft=${settings.rockerMiddleLeftAction}, rockerRight=${settings.rockerMiddleRightAction}, wheelTilt=${settings.rockerWheelTilt}, lrRockerLeft=${settings.rockerLrLeftAction}, lrRockerRight=${settings.rockerLrRightAction}`,
     );
+  }
+
+  /** Leave no suppression, overlay or half-drawn gesture behind. */
+  function clearAllGestureState() {
+    cancelGesture();
+    clearModifiedRightGestureSuppressionState();
+    suppressPointerAfterRockerUntil = 0;
+    suppressAuxClickUntil = 0;
+    rockerHoldsRightButton = false;
+    lastRightStationaryClickAt = 0;
+    if (trailOverlayHost) trailOverlayHost.remove();
+    resetTrailOverlayRefs();
+    disarmSubframeRightGestureContextGuard();
+    subframeRightGestureButtonDown = false;
+    subframeRemoteGestureActive = false;
+    subframePress = null;
+    pendingRemoteIframeContextSuppressUntil = 0;
   }
 
   function pipeColorForAction(action, alpha) {
@@ -1130,7 +1294,7 @@ let gestureCurveScaleLen = 0;
       resetTrailOverlayRefs();
     }
     const uid = randomNaviGesturesUiSuffix();
-    const host = document.createElement("div");
+    const host = createHtmlElement("div");
     host.id = `ng-trail-host-${uid}`;
     host.setAttribute("data-navigestures-ui", "gesture-trail");
     host.setAttribute("aria-hidden", "true");
@@ -1138,7 +1302,7 @@ let gestureCurveScaleLen = 0;
     host.style.cssText =
       "position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:block;";
     const shadow = host.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
+    const style = createHtmlElement("style");
     style.textContent = `
       *, *::before, *::after { box-sizing: border-box; }
       canvas {
@@ -1163,23 +1327,18 @@ let gestureCurveScaleLen = 0;
     const shadow = trailOverlayHost.shadowRoot;
     if (!shadow) return false;
 
-    gesturePipeCanvas = document.createElement("canvas");
+    gesturePipeCanvas = createHtmlElement("canvas");
     gesturePipeCanvas.setAttribute("aria-hidden", "true");
     gesturePipeCtx = gesturePipeCanvas.getContext("2d");
     shadow.appendChild(gesturePipeCanvas);
 
-    trailCanvas = document.createElement("canvas");
+    trailCanvas = createHtmlElement("canvas");
     trailCanvas.setAttribute("aria-hidden", "true");
     trailCtx = trailCanvas.getContext("2d");
     shadow.appendChild(trailCanvas);
     resizeTrailCanvas();
     applyTrailStyle();
     return !!trailCtx;
-  }
-
-  function initTrailOverlay() {
-    ensureTrailCanvas();
-    resizeTrailCanvas();
   }
 
   function resizeTrailCanvas() {
@@ -1398,13 +1557,11 @@ let gestureCurveScaleLen = 0;
     if (pts.length < 2) return;
     trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
     strokeTrailPath(pts);
-    trailLastPoint = pts[pts.length - 1];
   }
 
   function clearTrail() {
     if (!trailCtx || !trailCanvas) return;
     trailCtx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
-    trailLastPoint = null;
   }
 
   function clearGesturePipeOverlay() {
@@ -1418,7 +1575,7 @@ let gestureCurveScaleLen = 0;
     }
   }
 
-  function startTrail(x, y) {
+  function startTrail() {
     ensureTrailCanvas();
     resizeTrailCanvas();
     if (!trailCtx) return;
@@ -1427,7 +1584,6 @@ let gestureCurveScaleLen = 0;
       clearTrailTimer = null;
     }
     clearTrail();
-    trailLastPoint = { x, y };
   }
 
   /** One full-path stroke per update so semi-transparent color does not stack at joints. */
@@ -1606,6 +1762,7 @@ let gestureCurveScaleLen = 0;
     }
     if (overlayViewportListener) return;
     overlayViewportListener = () => {
+      if (tracking) resizeTrailCanvas();
       if (gestureHintEl) applyGestureHintZoomIndependence();
       if (debugPanel) applyDebugPanelZoomIndependence();
     };
@@ -1663,18 +1820,18 @@ let gestureCurveScaleLen = 0;
   function ensureGestureHint() {
     if (gestureHintEl || !document.documentElement) return;
     const uid = randomNaviGesturesUiSuffix();
-    const host = document.createElement("div");
+    const host = createHtmlElement("div");
     host.id = `ng-hint-host-${uid}`;
     host.setAttribute("data-navigestures-ui", "gesture-hint");
     host.setAttribute("aria-live", "polite");
     host.style.cssText =
       "position:fixed;z-index:2147483647;pointer-events:none;visibility:hidden;display:block;";
     const shadow = host.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
+    const style = createHtmlElement("style");
     gestureHintStyleEl = style;
     applyGestureHintStyle();
     shadow.appendChild(style);
-    const pill = document.createElement("div");
+    const pill = createHtmlElement("div");
     pill.className = "ng-gesture-hint-pill";
     pill.id = `ng-hint-pill-${uid}`;
     shadow.appendChild(pill);
@@ -1778,6 +1935,7 @@ let gestureCurveScaleLen = 0;
 
   function beginGestureTracking(startX, startY) {
     tracking = true;
+    buttonUpSince = 0;
     blockGestureUntilRelease = false;
     path = [];
     strokePoints = [{ x: startX, y: startY }];
@@ -1803,8 +1961,7 @@ let gestureCurveScaleLen = 0;
     redrawGesturePipeOverlay();
     ensureGestureHint();
     updateOverlayViewportListeners();
-    const startPoint = toTrailPoint(startX, startY);
-    startTrail(startPoint.x, startPoint.y);
+    startTrail();
     applyTrailStyle();
     updateDebugCandidatesBar();
     appendDebugLog(
@@ -1888,6 +2045,7 @@ let gestureCurveScaleLen = 0;
   }
 
   function cancelGesture() {
+    const wasTracking = tracking;
     blockGestureUntilRelease = false;
     clearPendingGesturePress();
     if (clearTrailTimer) {
@@ -1895,7 +2053,7 @@ let gestureCurveScaleLen = 0;
       clearTrailTimer = null;
     }
     resetGestureState();
-    broadcastIframeGestureActive(false);
+    if (wasTracking) broadcastIframeGestureActive(false);
     clearTrail();
     if (rightGestureButtonDownReleaseTimer != null) {
       clearTimeout(rightGestureButtonDownReleaseTimer);
@@ -2060,6 +2218,8 @@ let gestureCurveScaleLen = 0;
     if (!tracking && pendingGesturePress) {
       if ((event.buttons & getConfiguredMouseButtonMask()) === 0) {
         clearPendingGesturePress();
+        scheduleRightGestureButtonDownRelease();
+        hideModifiedRightGestureCaptureOverlay(MODIFIED_RIGHT_OVERLAY_LINGER_MS);
         return;
       }
       if (maybeActivateGestureTracking(event.clientX, event.clientY)) {
@@ -2073,16 +2233,36 @@ let gestureCurveScaleLen = 0;
     if ((event.buttons & getConfiguredMouseButtonMask()) === 0) {
       // Do not end the gesture here: some platforms deliver a move with
       // button released before mouseup, which would have completed with
-      // allowAction=false and stolen the real release. Flush coordinates only.
+      // allowAction=false and stolen the real release. Flush coordinates only,
+      // unless the release has clearly gone missing (e.g. outside the window).
+      const now = Date.now();
+      if (!buttonUpSince) buttonUpSince = now;
+      if (now - buttonUpSince > LOST_RELEASE_GRACE_MS) {
+        cancelGesture();
+        return;
+      }
       ingestGesturePointerSample(event.clientX, event.clientY, {
         updateVisuals: true,
       });
       return;
     }
+    buttonUpSince = 0;
     ingestGesturePointerSample(event.clientX, event.clientY);
   }
 
   function onMouseUp(event) {
+    if (event.button === 2 && rockerHoldsRightButton) {
+      rockerHoldsRightButton = false;
+      suppressNextContextMenuUntil = Date.now() + NEXT_CONTEXT_MENU_SUPPRESS_MS;
+    }
+    if (
+      settings.triggerMouseButton === "middle" &&
+      event.button === 1 &&
+      (tracking || movedSincePress(lastGesturePress, event))
+    ) {
+      suppressAuxClickUntil = Date.now() + MIDDLE_DRAG_CLICK_SUPPRESS_MS;
+    }
+
     if (blockGestureUntilRelease && isMatchingMouseButton(event.button)) {
       blockGestureUntilRelease = false;
       clearRightClickPressSuppression();
@@ -2175,8 +2355,7 @@ let gestureCurveScaleLen = 0;
 
     if (!shouldBlockGestureContextMenu()) return;
 
-    const hadQueuedSuppress = suppressNextContextMenu;
-    if (hadQueuedSuppress) suppressNextContextMenu = false;
+    suppressNextContextMenuUntil = 0;
     suppressGestureContextMenu(event, contextMenuBlockReason());
   }
 
@@ -2192,6 +2371,12 @@ let gestureCurveScaleLen = 0;
       event.preventDefault();
       event.stopPropagation();
       appendDebugLog("Aux click suppressed after rocker.");
+      return;
+    }
+    if (event.button === 1 && Date.now() < suppressAuxClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      appendDebugLog("Aux click suppressed after middle-button gesture.");
       return;
     }
     if (event.button === 2 && shouldBlockGestureContextMenu()) {
@@ -2222,17 +2407,18 @@ let gestureCurveScaleLen = 0;
   }
 
   api.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes.settings) return;
-    settings = common.sanitizeSettings(
-      changes.settings.newValue || common.DEFAULT_SETTINGS,
-    );
-    if (!NG_IS_TOP_FRAME) return;
-    applyTrailStyle();
-    applyGestureHintStyle();
-    syncDebugPanelVisibility();
-    refreshOverlaysForZoom();
-    requestTabZoomFromBackground();
-    appendDebugLog("Settings updated from storage change.");
+    if (areaName !== "local") return;
+    if (changes.settings) {
+      settings = common.sanitizeSettings(
+        changes.settings.newValue || common.DEFAULT_SETTINGS,
+      );
+      applyActiveState(gesturesActive);
+    }
+    const siteChange = changes[common.DISABLED_SITES_KEY];
+    if (siteChange) {
+      disabledSites = common.sanitizeDisabledSites(siteChange.newValue);
+      void updateSiteState();
+    }
   });
 
   api.runtime.onMessage.addListener((message) => {
@@ -2252,14 +2438,19 @@ let gestureCurveScaleLen = 0;
       applyRelayedPointer(message.relay);
       return;
     }
-    if (message.type === "navigestures-remote-suppress-context" && !NG_IS_TOP_FRAME) {
+    if (
+      message.type === "navigestures-remote-suppress-context" &&
+      !NG_IS_TOP_FRAME &&
+      gesturesActive
+    ) {
       pendingRemoteIframeContextSuppressUntil =
         Date.now() + REMOTE_IFRAME_CONTEXT_SUPPRESS_MS;
       return;
     }
     if (
       message.type === "navigestures-iframe-gesture-active" &&
-      !NG_IS_TOP_FRAME
+      !NG_IS_TOP_FRAME &&
+      gesturesActive
     ) {
       subframeRemoteGestureActive = !!message.active;
       if (!message.active) {
@@ -2271,28 +2462,13 @@ let gestureCurveScaleLen = 0;
   window.addEventListener("DOMContentLoaded", syncDebugPanelVisibility, {
     once: true,
   });
-  if (NG_IS_TOP_FRAME) {
-    if (document.readyState === "loading") {
-      window.addEventListener("DOMContentLoaded", initTrailOverlay, {
-        once: true,
-      });
-    } else {
-      initTrailOverlay();
-    }
-    window.addEventListener("pageshow", initTrailOverlay);
-    window.addEventListener("resize", resizeTrailCanvas);
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener("resize", resizeTrailCanvas);
-      window.visualViewport.addEventListener("scroll", resizeTrailCanvas);
-    }
-  }
-
-  async function loadBridgeSettingsOnly() {
-    const data = await storageGet("settings");
-    settings = common.sanitizeSettings(
-      data.settings || common.DEFAULT_SETTINGS,
-    );
-  }
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted || !extensionIsAlive()) return;
+    // Back/forward cache: storage changes were missed while the page was
+    // frozen, and the toolbar button was reset by the navigation.
+    siteReportedDisabled = false;
+    void start();
+  });
 
   /** Last resolved top-viewport offset of this (cross-origin) frame. */
   let crossOriginFrameOffset = null;
@@ -2340,40 +2516,76 @@ let gestureCurveScaleLen = 0;
     );
   }
 
+  /** Origin of a gesture press made in this frame, until its release. */
+  let subframePress = null;
+  let lastSubframeStationaryRightAt = 0;
+
   function subframeOnMouseDownForRelay(event) {
     if (isRockerMouseDown(event) || isLrRockerMouseDown(event)) {
-      suppressPointerEventsAfterRocker();
-      event.preventDefault();
-      event.stopPropagation();
-      relaySubframePointer("mousedown", event, envelopeFromMouse, true);
-      return;
+      const action = isRockerMouseDown(event)
+        ? getRockerActionForButton(event.button)
+        : getLrRockerActionForButton(event.button);
+      if (action !== "none") {
+        suppressPointerEventsAfterRocker();
+        event.preventDefault();
+        event.stopPropagation();
+        relaySubframePointer("mousedown", event, envelopeFromMouse, true);
+        return;
+      }
     }
     if (!isMatchingMouseButton(event.button)) return;
     if (!isModifierSatisfied(event)) return;
 
+    subframePress = { clientX: event.clientX, clientY: event.clientY };
     if (settings.triggerMouseButton === "right") {
-      event.preventDefault();
-      armSubframeRightGestureContextGuard();
-      subframeRightGestureButtonDown = true;
+      const opensNativeMenu =
+        !requiresGestureModifier() &&
+        Date.now() - lastSubframeStationaryRightAt <= RIGHT_MENU_DOUBLECLICK_MS;
+      lastSubframeStationaryRightAt = 0;
+      if (opensNativeMenu) {
+        // Same escape hatch as the top frame, which also sees this press.
+        disarmSubframeRightGestureContextGuard();
+        subframeRightGestureButtonDown = false;
+        pendingRemoteIframeContextSuppressUntil = 0;
+      } else {
+        event.preventDefault();
+        armSubframeRightGestureContextGuard();
+        subframeRightGestureButtonDown = true;
+      }
     }
     relaySubframePointer("mousedown", event, envelopeFromMouse, true);
   }
 
   function subframeOnMouseMoveForRelay(event) {
-    if ((event.buttons & 7) === 0) return;
+    // The gesture may have started in another frame, so go by the button held.
+    const triggerHeld = (event.buttons & getConfiguredMouseButtonMask()) !== 0;
+    if (!triggerHeld && !subframeRemoteGestureActive) return;
     relaySubframePointer("mousemove", event, envelopeFromMouse, false);
   }
 
   function subframeOnMouseUpForRelay(event) {
+    const isTrigger = isMatchingMouseButton(event.button);
+    if (!isTrigger && !subframeRemoteGestureActive) return;
     if (settings.triggerMouseButton === "right" && event.button === 2) {
       disarmSubframeRightGestureContextGuard();
       subframeRightGestureButtonDown = false;
+    }
+    if (isTrigger) {
+      const moved =
+        subframeRemoteGestureActive || movedSincePress(subframePress, event);
+      lastSubframeStationaryRightAt =
+        subframePress && !moved && event.button === 2 ? Date.now() : 0;
+      if (moved && event.button === 1) {
+        suppressAuxClickUntil = Date.now() + MIDDLE_DRAG_CLICK_SUPPRESS_MS;
+      }
+      subframePress = null;
     }
     relaySubframePointer("mouseup", event, envelopeFromMouse, false);
   }
 
   function subframeOnWheelForRelay(event) {
     if (!isLikelyRockerWheelEvent(event)) return;
+    if (getRockerActionForWheelDelta(event.deltaX) === "none") return;
     suppressPointerEventsAfterRocker();
     event.preventDefault();
     event.stopPropagation();
@@ -2393,7 +2605,6 @@ let gestureCurveScaleLen = 0;
     if (
       subframeRightGestureButtonDown ||
       subframeRemoteGestureActive ||
-      Date.now() < modifiedRightContextSuppressUntil ||
       (settings.triggerMouseButton === "right" &&
         Date.now() < subframeRightGestureContextGuardUntil)
     ) {
@@ -2409,51 +2620,88 @@ let gestureCurveScaleLen = 0;
   }
 
   function subframeOnAuxClickRelay(event) {
-    if (!shouldSuppressPointerAfterRocker()) return;
+    const afterMiddleDrag =
+      event.button === 1 && Date.now() < suppressAuxClickUntil;
+    if (!afterMiddleDrag && !shouldSuppressPointerAfterRocker()) return;
     event.preventDefault();
     event.stopPropagation();
   }
 
-  async function attachSubframePointerBridge() {
-    await loadBridgeSettingsOnly();
-    window.addEventListener("mousedown", subframeOnMouseDownForRelay, true);
-    window.addEventListener("mousemove", subframeOnMouseMoveForRelay, true);
-    window.addEventListener("mouseup", subframeOnMouseUpForRelay, true);
-    window.addEventListener("contextmenu", subframeRelayContextMenu, true);
-    window.addEventListener("click", subframeOnClickRelay, true);
-    window.addEventListener("auxclick", subframeOnAuxClickRelay, true);
-    window.addEventListener("wheel", subframeOnWheelForRelay, {
-      capture: true,
-      passive: false,
-    });
+  /** Undefined once the extension is reloaded, updated or removed. */
+  function extensionIsAlive() {
+    try {
+      return !!api.runtime.id;
+    } catch (_) {
+      return false;
+    }
   }
 
-  async function attachGestureListenersAfterSettings() {
-    await loadSettings();
-    window.addEventListener("mousedown", onMouseDown, true);
-    window.addEventListener("mousemove", onMouseMove, true);
-    window.addEventListener("mouseup", onMouseUp, true);
-    window.addEventListener("blur", cancelGesture);
-    window.addEventListener("pagehide", cancelGesture);
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) cancelGesture();
-    });
-    window.addEventListener("contextmenu", onContextMenu, true);
-    document.addEventListener("contextmenu", onContextMenu, true);
-    window.addEventListener("click", onClick, true);
-    window.addEventListener("auxclick", onAuxClick, true);
-    window.addEventListener("wheel", onWheel, {
-      capture: true,
-      passive: false,
-    });
+  function guarded(handler) {
+    return (event) => {
+      // Pages must not be able to trigger browser actions with forged events.
+      if (!event.isTrusted) return;
+      if (!extensionIsAlive()) {
+        // Nothing can act on gestures any more; hand the page back.
+        applyActiveState(false);
+        return;
+      }
+      handler(event);
+    };
+  }
+
+  function cancelGestureWhenHidden() {
+    if (document.hidden) cancelGesture();
+  }
+
+  const LISTENERS = NG_IS_TOP_FRAME
+    ? [
+        [window, "mousedown", guarded(onMouseDown), true],
+        [window, "mousemove", guarded(onMouseMove), true],
+        [window, "mouseup", guarded(onMouseUp), true],
+        [window, "contextmenu", guarded(onContextMenu), true],
+        [window, "click", guarded(onClick), true],
+        [window, "auxclick", guarded(onAuxClick), true],
+        [window, "blur", cancelGesture, false],
+        [window, "pagehide", cancelGesture, false],
+        [document, "visibilitychange", cancelGestureWhenHidden, false],
+      ]
+    : [
+        [window, "mousedown", guarded(subframeOnMouseDownForRelay), true],
+        [window, "mousemove", guarded(subframeOnMouseMoveForRelay), true],
+        [window, "mouseup", guarded(subframeOnMouseUpForRelay), true],
+        [window, "contextmenu", guarded(subframeRelayContextMenu), true],
+        [window, "click", guarded(subframeOnClickRelay), true],
+        [window, "auxclick", guarded(subframeOnAuxClickRelay), true],
+      ];
+  const WHEEL_LISTENER = [
+    window,
+    "wheel",
+    guarded(NG_IS_TOP_FRAME ? onWheel : subframeOnWheelForRelay),
+    { capture: true, passive: false },
+  ];
+
+  function toggleListener([target, type, handler, options], on) {
+    if (on) target.addEventListener(type, handler, options);
+    else target.removeEventListener(type, handler, options);
+  }
+
+  function syncListeners() {
+    for (const listener of LISTENERS) toggleListener(listener, gesturesActive);
+    // Non-passive, so only present when a wheel tilt can do something.
+    const wheelRockerEnabled =
+      settings.rockerWheelTilt &&
+      (settings.rockerMiddleLeftAction !== "none" ||
+        settings.rockerMiddleRightAction !== "none");
+    toggleListener(WHEEL_LISTENER, gesturesActive && wheelRockerEnabled);
   }
 
   // Every frame answers offset requests from its child frames.
   window.addEventListener("message", onFrameOffsetMessage, true);
 
-  if (NG_IS_TOP_FRAME) {
-    void attachGestureListenersAfterSettings();
-  } else {
-    void attachSubframePointerBridge();
+  async function start() {
+    await loadSettings();
+    await updateSiteState();
   }
+
+  void start();
 })();

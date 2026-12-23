@@ -60,6 +60,7 @@
   const rockerMiddleRightActionInput = document.getElementById(
     "rockerMiddleRightAction",
   );
+  const rockerWheelTiltInput = document.getElementById("rockerWheelTilt");
   const rockerLrLeftActionInput = document.getElementById("rockerLrLeftAction");
   const rockerLrRightActionInput = document.getElementById("rockerLrRightAction");
   const trainingModeInput = document.getElementById("trainingMode");
@@ -74,6 +75,8 @@
   const teachRestoreDefault = document.getElementById("teachRestoreDefault");
   const teachModalTitle = document.getElementById("teachModalTitle");
   const teachCtx = teachCanvas.getContext("2d");
+  const disabledSitesCard = document.getElementById("disabledSitesCard");
+  const disabledSitesList = document.getElementById("disabledSites");
 
   const PREVIEW_DISPLAY_PX = 264;
   const TARGET_LINE_PX = 2.1;
@@ -87,29 +90,55 @@
   let teachPoints = [];
   let teachCurrentAction = null;
   let teachLastStroke = { template: null };
-  let gesturePathTemplatesState = common.defaultGesturePathTemplates();
-  let gestureTokensState = {};
-  let suppressAutoSave = false;
+  /** Settings as last loaded or written; the form is inert until they load. */
+  let settings = null;
+  /** Edits by setting name that are not written yet. */
+  let unsavedEdits = {};
+  /** Text or number input holding typed text that is not committed yet. */
+  let draftInput = null;
+  let settingsWriteCount = 0;
   let autoSaveTimer = null;
   const AUTO_SAVE_MS = 400;
+  let statusTimer = null;
+  const STATUS_MS = 4000;
+  let shownDisabledSites = [];
+  let siteUpdates = Promise.resolve();
+  /** Sizes and pointer step for test-drawing a gesture against the others. */
+  const CONFLICT_TEST_SCALES = [1, 2, 3];
+  const CONFLICT_TEST_STEP_PX = 6;
 
+  /** Color inputs; every other control's id is the name of its setting. */
+  const COLOR_INPUT_SETTINGS = {
+    trailColorPicker: "trailColor",
+    trailColorHex: "trailColor",
+    trailBorderColorPicker: "trailBorderColor",
+    trailBorderColorHex: "trailBorderColor",
+    hintBackgroundPicker: "hintBackgroundColor",
+    hintBackgroundHex: "hintBackgroundColor",
+    hintBorderPicker: "hintBorderColor",
+    hintBorderHex: "hintBorderColor",
+    hintBorderMatchedPicker: "hintBorderMatchedColor",
+    hintBorderMatchedHex: "hintBorderMatchedColor",
+  };
+
+  /** Rejects on failure: saving after a failed read would erase what is stored. */
   function storageGet(key) {
     if (isBrowserApi) {
-      return api.storage.local.get(key).catch(() => ({}));
+      return api.storage.local.get(key);
     }
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       try {
         api.storage.local.get(key, (value) => {
           const err = api.runtime && api.runtime.lastError;
           if (err) {
-            resolve({});
+            reject(new Error(err.message));
             return;
           }
           resolve(value || {});
         });
-      } catch (_) {
-        resolve({});
+      } catch (err) {
+        reject(err);
       }
     });
   }
@@ -138,6 +167,22 @@
   function setStatus(text, isError = false) {
     statusEl.textContent = text;
     statusEl.classList.toggle("err", !!isError);
+    clearTimeout(statusTimer);
+    if (text && !isError) {
+      statusTimer = setTimeout(() => setStatus(""), STATUS_MS);
+    }
+  }
+
+  /** The control in use keeps its content; it catches up when it loses focus. */
+  function setField(input, value) {
+    if (
+      input === document.activeElement &&
+      (input === draftInput || document.hasFocus())
+    ) {
+      return;
+    }
+    if (input.type === "checkbox") input.checked = !!value;
+    else input.value = String(value);
   }
 
   function formatOpacityPercent(opacity) {
@@ -159,9 +204,9 @@
       rawOpacity,
       fallbackOpacity,
     );
-    pickerInput.value = color;
-    hexInput.value = color;
-    opacityInput.value = String(opacity);
+    setField(pickerInput, color);
+    setField(hexInput, color);
+    setField(opacityInput, opacity);
     if (opacityValueEl) {
       opacityValueEl.textContent = formatOpacityPercent(opacity);
     }
@@ -197,19 +242,6 @@
       pickerInput.value = normalized;
     });
 
-    hexInput.addEventListener("blur", () => {
-      syncColorWithOpacityInputs(
-        pickerInput,
-        hexInput,
-        opacityInput,
-        opacityValueEl,
-        hexInput.value,
-        opacityInput.value,
-        fallbackColor,
-        fallbackOpacity,
-      );
-    });
-
     opacityInput.addEventListener("input", () => {
       const opacity = common.normalizeOpacityPercent(
         opacityInput.value,
@@ -220,12 +252,6 @@
         opacityValueEl.textContent = formatOpacityPercent(opacity);
       }
     });
-  }
-
-  function getMinSegmentPxFromForm() {
-    const m = Number(minSegmentPxInput.value);
-    if (!Number.isFinite(m)) return common.DEFAULT_SETTINGS.minSegmentPx;
-    return Math.min(80, Math.max(8, Math.round(m)));
   }
 
   function clearTeachCanvas() {
@@ -259,10 +285,7 @@
   }
 
   function closeTeachModal() {
-    teachModal.setAttribute("hidden", "");
-    teachCurrentAction = null;
-    teachRecording = false;
-    teachPoints = [];
+    teachModal.close();
   }
 
   function parseViewBoxSize(viewBoxStr) {
@@ -390,12 +413,13 @@
   function updateGestureRowPreview(action) {
     const svg = document.getElementById(`gesture-svg-${action}`);
     if (!svg) return;
-    const tmpl = gesturePathTemplatesState[action];
+    const current = currentSettings();
+    const tmpl = current.gesturePathTemplates[action];
     const spec =
       tmpl && tmpl.length
         ? common.gesturePreviewArrowSpecFromTemplate(tmpl)
         : common.gesturePreviewArrowSpecFromTokens(
-            gestureTokensState[action] || [],
+            current.gestures[action] || [],
           );
     applyGesturePreviewSvg(svg, spec);
   }
@@ -403,13 +427,13 @@
   function openTeachModal(action) {
     teachCurrentAction = action;
     teachModalTitle.textContent = `Edit: ${common.ACTION_LABELS[action]}`;
-    teachModal.removeAttribute("hidden");
     teachPoints = [];
     teachLastStroke = { template: null };
     teachSave.disabled = true;
     teachPreview.textContent = "";
     teachRecording = false;
     clearTeachCanvas();
+    teachModal.showModal();
   }
 
   function buildGestureRows() {
@@ -418,7 +442,8 @@
       const row = document.createElement("div");
       row.className = "row";
 
-      const label = document.createElement("label");
+      const label = document.createElement("span");
+      label.className = "gesture-name";
       label.textContent = common.ACTION_LABELS[action];
 
       const wrap = document.createElement("div");
@@ -459,17 +484,12 @@
     }
   }
 
-  function renderSettings(settings) {
-    gesturePathTemplatesState = common.sanitizeGesturePathTemplates(
-      settings.gesturePathTemplates,
-    );
-    for (const action of common.ACTIONS) {
-      gestureTokensState[action] = [...(settings.gestures[action] || [])];
-      updateGestureRowPreview(action);
-    }
-    minSegmentPxInput.value = String(settings.minSegmentPx);
-    pipeWidthInput.value = String(settings.pipeWidth);
-    inaccuracyDegreesInput.value = String(settings.inaccuracyDegrees);
+  function renderSettings() {
+    const settings = currentSettings();
+    for (const action of common.ACTIONS) updateGestureRowPreview(action);
+    setField(minSegmentPxInput, settings.minSegmentPx);
+    setField(pipeWidthInput, settings.pipeWidth);
+    setField(inaccuracyDegreesInput, settings.inaccuracyDegrees);
     syncColorWithOpacityInputs(
       trailColorPickerInput,
       trailColorHexInput,
@@ -480,7 +500,7 @@
       common.DEFAULT_SETTINGS.trailColor,
       common.DEFAULT_SETTINGS.trailOpacity,
     );
-    trailWidthInput.value = String(settings.trailWidth);
+    setField(trailWidthInput, settings.trailWidth);
     syncColorWithOpacityInputs(
       trailBorderColorPickerInput,
       trailBorderColorHexInput,
@@ -491,7 +511,7 @@
       common.DEFAULT_SETTINGS.trailBorderColor,
       common.DEFAULT_SETTINGS.trailBorderOpacity,
     );
-    trailBorderWidthInput.value = String(settings.trailBorderWidth);
+    setField(trailBorderWidthInput, settings.trailBorderWidth);
     syncColorWithOpacityInputs(
       hintBackgroundPickerInput,
       hintBackgroundHexInput,
@@ -522,69 +542,64 @@
       common.DEFAULT_SETTINGS.hintBorderMatchedColor,
       common.DEFAULT_SETTINGS.hintBorderMatchedOpacity,
     );
-    triggerMouseButtonInput.value = settings.triggerMouseButton;
-    triggerModifierInput.value = settings.triggerModifier;
-    rockerMiddleLeftActionInput.value = settings.rockerMiddleLeftAction;
-    rockerMiddleRightActionInput.value = settings.rockerMiddleRightAction;
-    rockerLrLeftActionInput.value = settings.rockerLrLeftAction;
-    rockerLrRightActionInput.value = settings.rockerLrRightAction;
-    trainingModeInput.checked = !!settings.trainingMode;
-    showDebugLogWindowInput.checked = !!settings.showDebugLogWindow;
+    setField(triggerMouseButtonInput, settings.triggerMouseButton);
+    setField(triggerModifierInput, settings.triggerModifier);
+    setField(rockerMiddleLeftActionInput, settings.rockerMiddleLeftAction);
+    setField(rockerMiddleRightActionInput, settings.rockerMiddleRightAction);
+    setField(rockerWheelTiltInput, settings.rockerWheelTilt);
+    setField(rockerLrLeftActionInput, settings.rockerLrLeftAction);
+    setField(rockerLrRightActionInput, settings.rockerLrRightAction);
+    setField(trainingModeInput, settings.trainingMode);
+    setField(showDebugLogWindowInput, settings.showDebugLogWindow);
   }
 
-  function collectSettingsFromForm() {
-    const gestures = {};
-    for (const action of common.ACTIONS) {
-      if (
-        gesturePathTemplatesState[action] &&
-        gesturePathTemplatesState[action].length
-      ) {
-        gestures[action] = [];
-      } else {
-        gestures[action] = common.normalizeGestureArray(
-          gestureTokensState[action],
-          common.DEFAULT_SETTINGS.gestures[action],
-        );
-      }
-    }
+  function currentSettings() {
+    return { ...settings, ...unsavedEdits };
+  }
 
-    return common.sanitizeSettings({
-      gestures,
-      gesturePathTemplates: gesturePathTemplatesState,
-      minSegmentPx: minSegmentPxInput.value,
-      pipeWidth: pipeWidthInput.value,
-      inaccuracyDegrees: inaccuracyDegreesInput.value,
-      trailColor: trailColorHexInput.value,
-      trailOpacity: trailOpacityInput.value,
-      trailWidth: trailWidthInput.value,
-      trailBorderColor: trailBorderColorHexInput.value,
-      trailBorderOpacity: trailBorderOpacityInput.value,
-      trailBorderWidth: trailBorderWidthInput.value,
-      hintBackgroundColor: hintBackgroundHexInput.value,
-      hintBackgroundOpacity: hintBackgroundOpacityInput.value,
-      hintBorderColor: hintBorderHexInput.value,
-      hintBorderOpacity: hintBorderOpacityInput.value,
-      hintBorderMatchedColor: hintBorderMatchedHexInput.value,
-      hintBorderMatchedOpacity: hintBorderMatchedOpacityInput.value,
-      triggerMouseButton: triggerMouseButtonInput.value,
-      triggerModifier: triggerModifierInput.value,
-      rockerMiddleLeftAction: rockerMiddleLeftActionInput.value,
-      rockerMiddleRightAction: rockerMiddleRightActionInput.value,
-      rockerLrLeftAction: rockerLrLeftActionInput.value,
-      rockerLrRightAction: rockerLrRightActionInput.value,
-      trainingMode: trainingModeInput.checked,
-      showDebugLogWindow: showDebugLogWindowInput.checked,
-    });
+  function isTypedInput(input) {
+    return input.type === "text" || input.type === "number";
+  }
+
+  function settingForInput(input) {
+    return COLOR_INPUT_SETTINGS[input.id] || input.id;
+  }
+
+  /** Note an input's value as an edit; empty or invalid text changes nothing. */
+  function recordEdit(input) {
+    const key = settingForInput(input);
+    const current = currentSettings();
+    let value = input.type === "checkbox" ? input.checked : input.value;
+    if (input.type === "number" && value === "") value = current[key];
+    if (input.id in COLOR_INPUT_SETTINGS) {
+      value = common.normalizeHexColor(value, current[key]);
+    }
+    value = common.sanitizeSettings({ ...current, [key]: value })[key];
+    if (value !== current[key]) unsavedEdits[key] = value;
+  }
+
+  function commitEdit(input) {
+    draftInput = null;
+    recordEdit(input);
+    if (isTypedInput(input)) {
+      input.value = String(currentSettings()[settingForInput(input)]);
+    }
+    renderSettings();
+    saveUnsavedEdits();
+  }
+
+  function saveUnsavedEdits() {
+    if (Object.keys(unsavedEdits).length) void persistSettings();
   }
 
   async function persistSettings() {
+    clearTimeout(autoSaveTimer);
+    settings = common.sanitizeSettings(currentSettings());
+    unsavedEdits = {};
+    settingsWriteCount += 1;
     try {
-      const settings = collectSettingsFromForm();
       await storageSet({ settings });
       setStatus("Saved.");
-      suppressAutoSave = true;
-      renderSettings(settings);
-      suppressAutoSave = false;
       return true;
     } catch (_) {
       setStatus("Could not save settings.", true);
@@ -592,45 +607,221 @@
     }
   }
 
-  function scheduleAutoSave() {
-    if (suppressAutoSave) return;
-    clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(() => {
-      void persistSettings();
-    }, AUTO_SAVE_MS);
-  }
-
-  async function loadAndRender() {
-    suppressAutoSave = true;
+  async function loadSettings() {
+    const writeCount = settingsWriteCount;
     try {
       const data = await storageGet("settings");
-      const settings = common.sanitizeSettings(
+      // This page saved meanwhile, and that save triggers another load.
+      if (writeCount !== settingsWriteCount) return;
+      settings = common.sanitizeSettings(
         data.settings || common.DEFAULT_SETTINGS,
       );
-      renderSettings(settings);
-    } finally {
-      suppressAutoSave = false;
+      renderSettings();
+      form.inert = false;
+    } catch (_) {
+      setStatus("Could not load settings. Reload the page to try again.", true);
     }
   }
 
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (!suppressAutoSave) {
-      clearTimeout(autoSaveTimer);
-      void persistSettings();
+  /** The settings with `action` using `template`, or its default if null. */
+  function settingsWithGesture(action, template) {
+    const current = currentSettings();
+    return {
+      ...current,
+      gestures: {
+        ...current.gestures,
+        [action]: template ? [] : [...common.DEFAULT_SETTINGS.gestures[action]],
+      },
+      gesturePathTemplates: {
+        ...current.gesturePathTemplates,
+        [action]: template,
+      },
+    };
+  }
+
+  function saveGesture(action, template) {
+    const { gestures, gesturePathTemplates } = settingsWithGesture(
+      action,
+      template,
+    );
+    Object.assign(unsavedEdits, { gestures, gesturePathTemplates });
+    closeTeachModal();
+    renderSettings();
+    return persistSettings();
+  }
+
+  /** What fires if `drawn`'s gesture is drawn exactly and only `actions` exist. */
+  function recognizeExactDrawing(drawn, actions, allSettings, scale) {
+    const line = common.buildPipeCenterline(
+      drawn,
+      allSettings,
+      { x: 0, y: 0 },
+      scale,
+    );
+    if (!line) return null;
+    const tested = { ...allSettings, gestures: {}, gesturePathTemplates: {} };
+    for (const action of actions) {
+      tested.gestures[action] = allSettings.gestures[action];
+      tested.gesturePathTemplates[action] =
+        allSettings.gesturePathTemplates[action];
     }
+    const points = [line[0]];
+    const length = common.polylineLength(line);
+    const step = CONFLICT_TEST_STEP_PX;
+    for (let at = step; at < length; at += step) {
+      points.push(common.pointAtArcLength(line, at));
+    }
+    points.push(line[line.length - 1]);
+
+    const path = [];
+    const anchor = common.createGestureAnchorState(line[0].x, line[0].y);
+    let state = common.createPipeMatchState(tested, line[0], scale);
+    for (const p of points.slice(1)) {
+      common.processGestureMove(anchor, p.x, p.y, tested.minSegmentPx, path);
+      state = common.advancePipeMatchState(state, p, scale, tested, path);
+    }
+    return common.resolvePipeAction(state, undefined, path, tested, points);
+  }
+
+  /** True if `drawn`'s gesture works alone but at no size next to `rival`'s. */
+  function gestureLosesTo(drawn, rival, allSettings) {
+    const scales = CONFLICT_TEST_SCALES.filter(
+      (scale) =>
+        recognizeExactDrawing(drawn, [drawn], allSettings, scale) === drawn,
+    );
+    return (
+      scales.length > 0 &&
+      scales.every(
+        (scale) =>
+          recognizeExactDrawing(drawn, [drawn, rival], allSettings, scale) !==
+          drawn,
+      )
+    );
+  }
+
+  function findConflictingAction(action, allSettings) {
+    return common.ACTIONS.find(
+      (other) =>
+        other !== action &&
+        common.actionIsConfigured(other, allSettings) &&
+        (gestureLosesTo(action, other, allSettings) ||
+          gestureLosesTo(other, action, allSettings)),
+    );
+  }
+
+  function renderDisabledSites(sites) {
+    const focusedIndex = Array.from(
+      disabledSitesList.querySelectorAll("button"),
+    ).indexOf(document.activeElement);
+    const focusedSite = shownDisabledSites[focusedIndex];
+    shownDisabledSites = sites;
+
+    disabledSitesList.textContent = "";
+    for (const site of sites) {
+      const name = document.createElement("span");
+      name.textContent = common.siteLabel(site);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = "Turn on";
+      button.setAttribute(
+        "aria-label",
+        `Turn on gestures for ${common.siteLabel(site)}`,
+      );
+      button.addEventListener("click", () => {
+        // One at a time, so quick clicks do not write back each other's site.
+        siteUpdates = siteUpdates.then(() => turnSiteOn(site));
+      });
+      const item = document.createElement("li");
+      item.append(name, button);
+      disabledSitesList.appendChild(item);
+    }
+    disabledSitesCard.hidden = sites.length === 0;
+
+    if (focusedIndex < 0) return;
+    const sameSite = sites.indexOf(focusedSite);
+    const index =
+      sameSite >= 0 ? sameSite : Math.min(focusedIndex, sites.length - 1);
+    const next =
+      disabledSitesList.querySelectorAll("button")[index] ||
+      gestureRows.querySelector("button");
+    next.focus({ preventScroll: true });
+  }
+
+  async function readDisabledSites() {
+    const data = await storageGet(common.DISABLED_SITES_KEY);
+    return common.sanitizeDisabledSites(data[common.DISABLED_SITES_KEY]);
+  }
+
+  async function loadDisabledSites() {
+    try {
+      renderDisabledSites(await readDisabledSites());
+    } catch (_) {
+      setStatus("Could not load the sites with gestures turned off.", true);
+    }
+  }
+
+  async function turnSiteOn(site) {
+    const label = common.siteLabel(site);
+    try {
+      const sites = common.withSiteDisabled(
+        await readDisabledSites(),
+        site,
+        false,
+      );
+      await storageSet({ [common.DISABLED_SITES_KEY]: sites });
+      renderDisabledSites(sites);
+      setStatus(`Gestures are on again for ${label}.`);
+    } catch (_) {
+      setStatus(`Could not turn gestures on for ${label}.`, true);
+    }
+  }
+
+  form.addEventListener("submit", (event) => event.preventDefault());
+  form.addEventListener("input", (event) => {
+    // Typed text is saved once it is complete (change), never half-way.
+    if (isTypedInput(event.target)) {
+      draftInput = event.target;
+      return;
+    }
+    recordEdit(event.target);
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(saveUnsavedEdits, AUTO_SAVE_MS);
   });
-  form.addEventListener("input", scheduleAutoSave);
-  form.addEventListener("change", scheduleAutoSave);
+  form.addEventListener("change", (event) => commitEdit(event.target));
+  form.addEventListener("focusout", () => {
+    if (draftInput) commitEdit(draftInput);
+    else renderSettings();
+  });
+
+  function saveBeforeLeaving() {
+    if (draftInput) recordEdit(draftInput);
+    saveUnsavedEdits();
+  }
+  window.addEventListener("pagehide", saveBeforeLeaving);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) saveBeforeLeaving();
+  });
+
+  api.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local") return;
+    if (changes.settings) void loadSettings();
+    if (changes[common.DISABLED_SITES_KEY]) void loadDisabledSites();
+  });
 
   resetBtn.addEventListener("click", async () => {
-    try {
-      await storageSet({ settings: common.DEFAULT_SETTINGS });
-      suppressAutoSave = true;
-      renderSettings(common.DEFAULT_SETTINGS);
-      suppressAutoSave = false;
+    if (
+      !confirm(
+        "Reset all settings and taught gestures to their defaults? This cannot be undone.",
+      )
+    ) {
+      return;
+    }
+    unsavedEdits = common.sanitizeSettings(common.DEFAULT_SETTINGS);
+    renderSettings();
+    if (await persistSettings()) {
       setStatus("Defaults restored.");
-    } catch (_) {
+    } else {
       setStatus("Could not reset settings.", true);
     }
   });
@@ -681,11 +872,12 @@
   teachRestoreDefault.addEventListener("click", async () => {
     if (!teachCurrentAction) return;
     const a = teachCurrentAction;
-    gesturePathTemplatesState[a] = null;
-    gestureTokensState[a] = [...(common.DEFAULT_SETTINGS.gestures[a] || [])];
-    closeTeachModal();
-    updateGestureRowPreview(a);
-    if (await persistSettings()) {
+    const rival = findConflictingAction(a, settingsWithGesture(a, null));
+    if (rival) {
+      teachPreview.textContent = `The default is too similar to “${common.ACTION_LABELS[rival]}”. Change that gesture first.`;
+      return;
+    }
+    if (await saveGesture(a, null)) {
       setStatus("Gesture restored to default path.");
     } else {
       setStatus("Could not save restored gesture.", true);
@@ -694,11 +886,7 @@
 
   teachSave.addEventListener("click", async () => {
     if (!teachCurrentAction || !teachLastStroke.template) return;
-    gesturePathTemplatesState[teachCurrentAction] = teachLastStroke.template;
-    gestureTokensState[teachCurrentAction] = [];
-    updateGestureRowPreview(teachCurrentAction);
-    closeTeachModal();
-    if (await persistSettings()) {
+    if (await saveGesture(teachCurrentAction, teachLastStroke.template)) {
       setStatus("Gesture saved.");
     } else {
       setStatus(
@@ -712,19 +900,14 @@
     if (e.target === teachModal) closeTeachModal();
   });
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !teachModal.hasAttribute("hidden")) {
-      e.preventDefault();
-      closeTeachModal();
-    }
+  teachModal.addEventListener("close", () => {
+    teachCurrentAction = null;
+    teachRecording = false;
+    teachPoints = [];
   });
 
-  function teachModalIsOpen() {
-    return !teachModal.hasAttribute("hidden");
-  }
-
   function suppressMenuOnTeachCanvas(e) {
-    if (!teachModalIsOpen()) return;
+    if (!teachModal.open) return;
     e.preventDefault();
     e.stopPropagation();
   }
@@ -733,7 +916,7 @@
   teachCanvas.addEventListener(
     "mousedown",
     (e) => {
-      if (!teachModalIsOpen() || e.button !== 2) return;
+      if (!teachModal.open || e.button !== 2) return;
       e.preventDefault();
       e.stopPropagation();
     },
@@ -741,7 +924,7 @@
   );
 
   teachCanvas.addEventListener("pointerdown", (e) => {
-    if (teachModal.hasAttribute("hidden")) return;
+    if (!teachModal.open) return;
     teachRecording = true;
     teachSave.disabled = true;
     teachPoints = [{ x: e.clientX, y: e.clientY }];
@@ -753,7 +936,7 @@
   });
 
   teachCanvas.addEventListener("pointermove", (e) => {
-    if (!teachRecording || teachModal.hasAttribute("hidden")) return;
+    if (!teachRecording || !teachModal.open) return;
     teachPoints.push({ x: e.clientX, y: e.clientY });
     redrawTeachStroke();
     teachPreview.textContent =
@@ -770,14 +953,23 @@
       if (e.pointerId != null) teachCanvas.releasePointerCapture(e.pointerId);
     } catch (_) {}
     const minPx = Math.max(
-      getMinSegmentPxFromForm(),
+      currentSettings().minSegmentPx,
       common.PATH_MATCH_MIN_STROKE_PX,
     );
     const pts = teachPoints.map((p) => ({ x: p.x, y: p.y }));
     const len = common.polylineLength(pts);
     teachLastStroke = { template: null };
     if (len >= minPx) {
-      teachLastStroke.template = common.normalizeStrokeToTemplate(pts);
+      const template = common.normalizeStrokeToTemplate(pts);
+      const rival = findConflictingAction(
+        teachCurrentAction,
+        settingsWithGesture(teachCurrentAction, template),
+      );
+      if (rival) {
+        teachPreview.textContent = `Too similar to “${common.ACTION_LABELS[rival]}”. Draw a different shape.`;
+        return;
+      }
+      teachLastStroke.template = template;
       teachSave.disabled = false;
       teachPreview.textContent = "Shape ready — click Save gesture.";
     } else {
@@ -800,5 +992,6 @@
   buildRockerActionOptions(rockerMiddleRightActionInput);
   buildRockerActionOptions(rockerLrLeftActionInput);
   buildRockerActionOptions(rockerLrRightActionInput);
-  loadAndRender();
+  void loadSettings();
+  void loadDisabledSites();
 })();

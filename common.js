@@ -73,6 +73,7 @@
     triggerModifier: "unset",
     rockerMiddleLeftAction: "back",
     rockerMiddleRightAction: "forward",
+    rockerWheelTilt: false,
     rockerLrLeftAction: "back",
     rockerLrRightAction: "forward",
     showDebugLogWindow: false,
@@ -353,6 +354,8 @@
   }
 
   function clampNumber(value, min, max, fallback) {
+    // Number("") and Number(null) are 0, which would be stored as the minimum.
+    if (value === "" || value === null) return fallback;
     const num = Number(value);
     if (!Number.isFinite(num)) return fallback;
     return Math.min(max, Math.max(min, Math.round(num)));
@@ -560,6 +563,14 @@
       const observed = observedPath[i];
       const expected = toks[i];
       if (observed === expected) continue;
+      // A rounded corner passes through the diagonal between two directions.
+      if (
+        i > 0 &&
+        i === observedPath.length - 1 &&
+        collapseBridgeDiagonal([toks[i - 1], observed, expected])
+      ) {
+        continue;
+      }
       const observedAngle = angleForDirection(observed);
       const expectedAngle = angleForDirection(expected);
       if (
@@ -702,6 +713,10 @@
       showDebugLogWindow: normalizeBoolean(
         base.showDebugLogWindow,
         DEFAULT_SETTINGS.showDebugLogWindow,
+      ),
+      rockerWheelTilt: normalizeBoolean(
+        base.rockerWheelTilt,
+        DEFAULT_SETTINGS.rockerWheelTilt,
       ),
       trainingMode: normalizeBoolean(
         base.trainingMode,
@@ -1148,6 +1163,13 @@
     return true;
   }
 
+  /** True if the stroke has fewer directions than the action's gesture needs. */
+  function gestureTokensUnfinished(action, settings, observedPath) {
+    if (!settings || !observedPath) return false;
+    const toks = settings.gestures[action];
+    return Array.isArray(toks) && observedPath.length < toks.length;
+  }
+
   function templateMeanDistance(a, b) {
     if (
       !Array.isArray(a) ||
@@ -1215,7 +1237,9 @@
         prev && Number.isFinite(prev.score) ? prev.score : prev ? prev.progress : -Infinity;
       if (!prev || pipeScore > prevScore) bestByAction.set(pipe.action, pipe);
     }
-    const surviving = Array.from(bestByAction.values());
+    const surviving = Array.from(bestByAction.values()).filter(
+      (pipe) => !gestureTokensUnfinished(pipe.action, settings, observedPath),
+    );
     if (!surviving.length) return null;
     const canTok = !!(settings && observedPath && observedPath.length);
     const resolveScore = (pipe) => {
@@ -1274,6 +1298,45 @@
     return out;
   }
 
+  /** storage.local key; separate from "settings", which the options page rewrites whole. */
+  const DISABLED_SITES_KEY = "disabledSites";
+  const LOCAL_FILES_SITE_KEY = "file://";
+
+  /**
+   * Identity a page is remembered under when gestures are turned off for its
+   * site: the hostname without a leading "www.". All local files share one
+   * entry. Null for pages that extensions cannot run on.
+   */
+  function siteKeyFromUrl(url) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (_) {
+      return null;
+    }
+    if (parsed.protocol === "file:") return LOCAL_FILES_SITE_KEY;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.replace(/\.$/, "");
+    // Keep a bare "www.com": there "www" is the site's own name.
+    return host.replace(/^www\.(?=[^.]+\.)/, "") || null;
+  }
+
+  function siteLabel(siteKey) {
+    return siteKey === LOCAL_FILES_SITE_KEY ? "Local files" : siteKey;
+  }
+
+  function sanitizeDisabledSites(raw) {
+    if (!Array.isArray(raw)) return [];
+    const valid = raw.filter((site) => typeof site === "string" && site);
+    return Array.from(new Set(valid)).sort();
+  }
+
+  /** New site list with `siteKey` added or removed. */
+  function withSiteDisabled(sites, siteKey, disabled) {
+    const rest = sanitizeDisabledSites(sites).filter((s) => s !== siteKey);
+    return disabled ? sanitizeDisabledSites([...rest, siteKey]) : rest;
+  }
+
   globalThis.NaviGesturesCommon = {
     VALID_DIRECTIONS,
     ACTIONS,
@@ -1314,5 +1377,10 @@
     resolvePipeAction,
     survivingPipeActions,
     gestureTokensPrefixMatch,
+    DISABLED_SITES_KEY,
+    siteKeyFromUrl,
+    siteLabel,
+    sanitizeDisabledSites,
+    withSiteDisabled,
   };
 })();

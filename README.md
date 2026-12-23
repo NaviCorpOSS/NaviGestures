@@ -5,7 +5,9 @@ NaviGestures is a lightweight, privacy-focused mouse gesture extension for Firef
 ## What it can do
 
 - Trigger browser actions with mouse gestures (draw directions while holding the configured trigger button).
-- Trigger actions with middle-button rocker input (left/right press or wheel tilt, depending on hardware).
+- Trigger actions with middle-button rocker input (left/right press, or optionally wheel tilt).
+- Trigger actions with left/right rocker input (hold one button, press the other).
+- Turn gestures off for individual sites from the toolbar button; your choice is remembered.
 - Customize gesture mappings and rocker-left/rocker-right actions from the options page.
 - Tune gesture behavior (movement threshold, direction tolerance, trail color/width, trigger button/modifier).
 

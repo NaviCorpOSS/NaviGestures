@@ -81,6 +81,7 @@
                 padding: 18px;
                 margin-bottom: 16px;
                 box-shadow: 0 14px 35px rgba(0, 0, 0, 0.45);
+                overflow-wrap: anywhere;
             }
 
             .card p {
@@ -228,7 +229,12 @@
                     box-shadow 0.15s ease;
             }
 
-            button:hover {
+            button:disabled {
+                opacity: 0.45;
+                cursor: not-allowed;
+            }
+
+            button:enabled:hover {
                 border-color: color-mix(in srgb, var(--cyan) 55%, var(--line));
                 box-shadow: 0 0 14px rgba(49, 208, 255, 0.2);
             }
@@ -238,14 +244,55 @@
             }
 
             #status {
-                margin-top: 12px;
-                min-height: 1.2rem;
+                position: fixed;
+                inset: auto 12px 12px;
+                width: fit-content;
+                margin: 0 auto;
+                padding: 8px 16px;
+                border: 1px solid var(--line);
+                border-radius: 10px;
+                background: var(--bg);
+                box-shadow: 0 14px 35px rgba(0, 0, 0, 0.45);
                 font-size: 0.88rem;
                 color: var(--green);
+                pointer-events: none;
+            }
+
+            #status:empty {
+                padding: 0;
+                border: none;
             }
 
             #status.err {
                 color: #ff8a8a;
+            }
+
+            #disabledSites {
+                margin: 0;
+                padding: 0;
+                list-style: none;
+            }
+
+            #disabledSites li {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                padding: 8px 0;
+                border-top: 1px solid var(--line);
+                font-size: 0.92rem;
+            }
+
+            #disabledSites li:last-child {
+                padding-bottom: 0;
+            }
+
+            #disabledSites span {
+                min-width: 0;
+            }
+
+            #disabledSites button {
+                flex: none;
             }
 
             .gesture-input-wrap {
@@ -275,10 +322,12 @@
                 align-items: center;
             }
 
-            #gestureRows > .row > label {
+            .gesture-name {
                 font-size: 1.05rem;
                 font-weight: 600;
                 color: var(--text);
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
                 line-height: 1.35;
             }
 
@@ -290,6 +339,8 @@
                 border: 1px solid var(--line);
                 background: rgba(7, 10, 18, 0.88);
                 display: block;
+                /* Redrawing between press and release must not lose the click. */
+                pointer-events: none;
             }
 
             .gesture-preview-svg.gesture-preview-empty .gesture-path {
@@ -305,7 +356,11 @@
             .modal-overlay {
                 position: fixed;
                 inset: 0;
-                z-index: 1000;
+                width: 100%;
+                height: 100%;
+                max-width: none;
+                max-height: none;
+                border: none;
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -314,8 +369,8 @@
                 backdrop-filter: blur(4px);
             }
 
-            .modal-overlay[hidden] {
-                display: none !important;
+            .modal-overlay:not([open]) {
+                display: none;
             }
 
             .modal-card {
@@ -329,6 +384,7 @@
                 padding: 18px;
             }
 
+            .card h2,
             .modal-card h2 {
                 margin: 0 0 10px;
                 font-size: 0.9rem;
@@ -378,6 +434,13 @@
                 justify-content: flex-end;
                 gap: 10px;
             }
+
+            @media (max-width: 600px) {
+                .row,
+                #gestureRows > .row {
+                    grid-template-columns: 1fr;
+                }
+            }
         </style>
     </head>
     <body>
@@ -426,7 +489,21 @@
                 </p>
             </div>
 
-            <form id="settingsForm" class="card">
+            <section
+                id="disabledSitesCard"
+                class="card"
+                aria-labelledby="disabledSitesTitle"
+                hidden
+            >
+                <h2 id="disabledSitesTitle">Sites with gestures turned off</h2>
+                <p>
+                    You turn gestures off for a site from the NaviGestures
+                    toolbar button.
+                </p>
+                <ul id="disabledSites"></ul>
+            </section>
+
+            <form id="settingsForm" class="card" inert>
                 <div id="gestureRows"></div>
 
                 <div class="row">
@@ -467,7 +544,11 @@
                 <div class="row">
                     <label for="trailColorHex">Trail color</label>
                     <div class="color-inputs-with-opacity">
-                        <input id="trailColorPicker" type="color" />
+                        <input
+                            id="trailColorPicker"
+                            type="color"
+                            aria-label="Trail color picker"
+                        />
                         <input
                             id="trailColorHex"
                             type="text"
@@ -478,6 +559,7 @@
                             <input
                                 id="trailOpacity"
                                 type="range"
+                                aria-label="Trail opacity"
                                 min="0"
                                 max="100"
                                 step="1"
@@ -506,7 +588,11 @@
                 <div class="row">
                     <label for="trailBorderColorHex">Trail border</label>
                     <div class="color-inputs-with-opacity">
-                        <input id="trailBorderColorPicker" type="color" />
+                        <input
+                            id="trailBorderColorPicker"
+                            type="color"
+                            aria-label="Trail border color picker"
+                        />
                         <input
                             id="trailBorderColorHex"
                             type="text"
@@ -517,6 +603,7 @@
                             <input
                                 id="trailBorderOpacity"
                                 type="range"
+                                aria-label="Trail border opacity"
                                 min="0"
                                 max="100"
                                 step="1"
@@ -548,7 +635,11 @@
                 <div class="row">
                     <label for="hintBackgroundHex">Hint background</label>
                     <div class="color-inputs-with-opacity">
-                        <input id="hintBackgroundPicker" type="color" />
+                        <input
+                            id="hintBackgroundPicker"
+                            type="color"
+                            aria-label="Hint background color picker"
+                        />
                         <input
                             id="hintBackgroundHex"
                             type="text"
@@ -559,6 +650,7 @@
                             <input
                                 id="hintBackgroundOpacity"
                                 type="range"
+                                aria-label="Hint background opacity"
                                 min="0"
                                 max="100"
                                 step="1"
@@ -576,7 +668,11 @@
                 <div class="row">
                     <label for="hintBorderHex">Hint border</label>
                     <div class="color-inputs-with-opacity">
-                        <input id="hintBorderPicker" type="color" />
+                        <input
+                            id="hintBorderPicker"
+                            type="color"
+                            aria-label="Hint border color picker"
+                        />
                         <input
                             id="hintBorderHex"
                             type="text"
@@ -587,6 +683,7 @@
                             <input
                                 id="hintBorderOpacity"
                                 type="range"
+                                aria-label="Hint border opacity"
                                 min="0"
                                 max="100"
                                 step="1"
@@ -606,7 +703,11 @@
                         >Hint border (matched)</label
                     >
                     <div class="color-inputs-with-opacity">
-                        <input id="hintBorderMatchedPicker" type="color" />
+                        <input
+                            id="hintBorderMatchedPicker"
+                            type="color"
+                            aria-label="Hint border (matched) color picker"
+                        />
                         <input
                             id="hintBorderMatchedHex"
                             type="text"
@@ -619,6 +720,7 @@
                             <input
                                 id="hintBorderMatchedOpacity"
                                 type="range"
+                                aria-label="Hint border (matched) opacity"
                                 min="0"
                                 max="100"
                                 step="1"
@@ -666,6 +768,18 @@
                 </div>
 
                 <div class="row">
+                    <label for="rockerWheelTilt"
+                        >Wheel tilt triggers middle-rock actions</label
+                    >
+                    <input
+                        id="rockerWheelTilt"
+                        type="checkbox"
+                        class="inline-checkbox"
+                        title="For mice that tilt the wheel. Sideways trackpad swipes will trigger the actions too."
+                    />
+                </div>
+
+                <div class="row">
                     <label for="rockerLrLeftAction"
                         >L/R-rock left click (while holding right)</label
                     >
@@ -706,17 +820,17 @@
                         Reset defaults
                     </button>
                 </div>
-                <div id="status"></div>
             </form>
         </div>
 
-        <div id="teachModal" class="modal-overlay" hidden>
-            <div
-                class="modal-card"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="teachModalTitle"
-            >
+        <div id="status" role="status"></div>
+
+        <dialog
+            id="teachModal"
+            class="modal-overlay"
+            aria-labelledby="teachModalTitle"
+        >
+            <div class="modal-card">
                 <h2 id="teachModalTitle">Edit gesture</h2>
                 <p class="teach-hint">
                     Press and draw with your pointer. Release when finished. The
@@ -724,7 +838,11 @@
                     below (saved automatically).
                 </p>
                 <canvas id="teachCanvas" width="360" height="220"></canvas>
-                <p id="teachPreview" class="teach-preview"></p>
+                <p
+                    id="teachPreview"
+                    class="teach-preview"
+                    aria-live="polite"
+                ></p>
                 <div class="modal-actions">
                     <button
                         type="button"
@@ -738,6 +856,7 @@
                             type="button"
                             id="teachCancel"
                             class="secondary"
+                            autofocus
                         >
                             Cancel
                         </button>
@@ -747,7 +866,7 @@
                     </div>
                 </div>
             </div>
-        </div>
+        </dialog>
 
         <script src="common.js"></script>
         <script src="options.js"></script>
